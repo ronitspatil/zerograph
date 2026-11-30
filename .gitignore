@@ -5,3 +5,11 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .DS_Store
+.env
+.env.*
+!.env.example
+.coverage
+coverage.xml
+node_modules/
+.next/
+*.tsbuildinfo
