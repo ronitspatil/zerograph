@@ -95,15 +95,52 @@ def percentiles(samples: list[float]) -> dict:
     }
 
 
-def chunks(snapshot, limit: int):
-    """NDJSON chunks no larger than ``limit`` bytes, nodes first then edges."""
-    lines = (
-        *(json.dumps({"node": n.model_dump(mode="json")}) for n in snapshot.nodes),
-        *(json.dumps({"edge": e.model_dump(mode="json")}) for e in snapshot.edges),
-    )
+PAYLOAD_KEY = "qualification_payload"
+
+
+def fixture_payload(node_id: str, size: int) -> str:
+    """Deterministic synthetic metadata; persisted data, never ignored whitespace."""
+    digest = hashlib.sha256(node_id.encode()).hexdigest()
+    return (digest * ((size + len(digest) - 1) // len(digest)))[:size]
+
+
+def encoded_lines(snapshot, payload_bytes: int = 0):
+    """Serialize one entity at a time; do not materialize the entire NDJSON export."""
+    if payload_bytes < 0:
+        raise ValueError("payload_bytes must be nonnegative")
+    for node in snapshot.nodes:
+        document = node.model_dump(mode="json")
+        if payload_bytes:
+            document["metadata"] = {
+                **document.get("metadata", {}),
+                PAYLOAD_KEY: fixture_payload(node.id, payload_bytes),
+            }
+        yield (json.dumps({"node": document}) + "\n").encode()
+    for edge in snapshot.edges:
+        yield (json.dumps({"edge": edge.model_dump(mode="json")}) + "\n").encode()
+
+
+def payload_size(snapshot, minimum_bytes: int) -> int:
+    """Spread the requested extra bytes over nodes without padding the snapshot in RAM."""
+    if minimum_bytes < 0:
+        raise ValueError("minimum_bytes must be nonnegative")
+    if not minimum_bytes:
+        return 0
+    baseline = sum(len(line) for line in encoded_lines(snapshot))
+    deficit = max(0, minimum_bytes - baseline)
+    if deficit and not snapshot.nodes:
+        raise ValueError("A payload fixture needs at least one node")
+    return (deficit + len(snapshot.nodes) - 1) // len(snapshot.nodes) if deficit else 0
+
+
+def chunks(snapshot, limit: int, payload_bytes: int = 0):
+    """NDJSON chunks <= limit, nodes first. An oversized entity fails explicitly."""
+    if limit <= 0:
+        raise ValueError("Chunk limit must be positive")
     buffer, size = [], 0
-    for line in lines:
-        encoded = (line + "\n").encode()
+    for encoded in encoded_lines(snapshot, payload_bytes):
+        if len(encoded) > limit:
+            raise ValueError(f"Entity requires {len(encoded)} bytes, exceeding chunk limit {limit}")
         if size + len(encoded) > limit and buffer:
             yield b"".join(buffer)
             buffer, size = [], 0
@@ -111,6 +148,35 @@ def chunks(snapshot, limit: int):
         size += len(encoded)
     if buffer:
         yield b"".join(buffer)
+
+
+def verify_payload_records(records, expected_nodes: int, payload_bytes: int) -> dict:
+    """Check every stored fixture field, tolerating classification-added nodes only."""
+    seen = set()
+    for record in records:
+        node = json.loads(record["payload"])
+        payload = node.get("metadata", {}).get(PAYLOAD_KEY)
+        if payload is None:
+            continue
+        node_id = node["id"]
+        if node_id in seen or payload != fixture_payload(node_id, payload_bytes):
+            raise AssertionError(f"Stored fixture payload differs for node {node_id}")
+        seen.add(node_id)
+    if len(seen) != expected_nodes:
+        raise AssertionError(f"Expected {expected_nodes} fixture payloads, found {len(seen)}")
+    return {"nodes_verified": len(seen), "metadata_bytes_verified": len(seen) * payload_bytes,
+            "all_payloads_match": True}
+
+
+def verify_stored_payload(uri: str, revision: str, expected_nodes: int, payload_bytes: int) -> dict:
+    from neo4j import GraphDatabase
+
+    with GraphDatabase.driver(uri) as driver, driver.session(fetch_size=100) as session:
+        records = session.run(
+            "MATCH (n:Entity {tenant_id:'demo', revision:$revision}) RETURN n.payload AS payload",
+            revision=revision,
+        )
+        return verify_payload_records(records, expected_nodes, payload_bytes)
 
 
 class Poller:
@@ -249,11 +315,22 @@ def main() -> None:
     parser.add_argument("--revisions", type=int, default=3)
     parser.add_argument("--pollers", type=int, default=2)
     parser.add_argument("--chunk-bytes", type=int, default=3_900_000)
+    parser.add_argument("--minimum-upload-bytes", type=int, default=0,
+                        help="Minimum NDJSON bytes per revision; use 500000000 for decimal 0.5 GB. "
+                             "Adds deterministic node metadata verified after publication.")
     parser.add_argument("--exposed-rate", type=float, default=0.002)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not 100 <= args.size <= 1_000_000 or not 2 <= args.revisions <= 10:
         parser.error("Size 100..1000000 and 2..10 revisions are required")
+    if not 1 <= args.chunk_bytes <= 4_000_000:
+        parser.error("Chunk bytes must be 1..4000000 (the API body limit)")
+    if not 0 <= args.minimum_upload_bytes <= 1_000_000_000:
+        parser.error("Minimum upload bytes must be 0..1000000000")
+    if not 1 <= args.pollers <= 32 or not 0 <= args.exposed_rate <= 1:
+        parser.error("Pollers must be 1..32 and exposed rate 0..1")
+    if args.graph_uri == args.restore_graph_uri:
+        parser.error("Source and restore graphs must be different disposable instances")
     for uri in (args.graph_uri, args.restore_graph_uri):
         if not graph_is_empty(uri):
             parser.error(f"Graph at {uri} is not empty; use disposable instances")
@@ -291,6 +368,8 @@ def main() -> None:
         "app_database": "postgresql",
         "fixture": FIXTURE,
         "size": args.size,
+        "minimum_upload_bytes": args.minimum_upload_bytes,
+        "payload_fixture": "deterministic SHA-256-derived node metadata, not production data",
         "revisions": [],
     }
     api = None
@@ -330,11 +409,12 @@ def main() -> None:
             snapshot = generate(args.size, seed=7 + index, exposed_rate=args.exposed_rate)
             hub = next(n.id for n in snapshot.nodes if n.type.value == "CloudRole")
             entry = {"nodes": len(snapshot.nodes), "edges": len(snapshot.edges)}
+            padding = payload_size(snapshot, args.minimum_upload_bytes)
             started = time.perf_counter()
             upload = client.post("/api/v1/ingestions/uploads", json={"source": "snapshot"})
             assert upload.status_code == 201, upload.text
             upload_id, sent, count, slowest = upload.json()["id"], 0, 0, 0.0
-            for number, body in enumerate(chunks(snapshot, args.chunk_bytes)):
+            for number, body in enumerate(chunks(snapshot, args.chunk_bytes, padding)):
                 chunk_started = time.perf_counter()
                 response = client.put(f"/api/v1/ingestions/uploads/{upload_id}/chunks/{number}", content=body)
                 assert response.status_code == 200, response.text
@@ -349,6 +429,8 @@ def main() -> None:
                 "commit_s": round(time.perf_counter() - commit_started, 2),
                 "chunks": count,
                 "bytes": sent,
+                "minimum_bytes_met": sent >= args.minimum_upload_bytes,
+                "fixture_metadata_bytes_per_node": padding,
                 "slowest_chunk_s": round(slowest, 2),
             }
             del snapshot
@@ -367,6 +449,10 @@ def main() -> None:
             entry["job"] = {"status": job["status"], "node_count": job["node_count"]}
             overview = client.get("/api/v1/overview").json()
             entry["revision"] = overview["revision"]
+            if padding:
+                entry["stored_payload"] = verify_stored_payload(
+                    args.graph_uri, entry["revision"], entry["nodes"], padding
+                )
             entry["overview"] = {
                 key: overview[key]
                 for key in ("total_nhis", "toxic_combinations", "high_blast_radius", "data_assets")
@@ -458,6 +544,14 @@ def main() -> None:
         # The first publication runs against an empty tenant (hub neighborhood 404s).
         "all_reads_200_while_replacing_a_revision": all(
             entry["readers_during_publish"]["non_200"] == 0 for entry in report["revisions"][1:]
+        ),
+        "minimum_upload_bytes_met": all(
+            entry["upload"]["minimum_bytes_met"] for entry in report["revisions"]
+        ),
+        "fixture_payloads_persisted": all(
+            not entry["upload"]["fixture_metadata_bytes_per_node"]
+            or entry.get("stored_payload", {}).get("all_payloads_match", False)
+            for entry in report["revisions"]
         ),
         "jobs_completed": all(entry["job"]["status"] == "completed" for entry in report["revisions"]),
         "retention_deleted_full_revision": report["retention"]["deleted_first_revision"]
