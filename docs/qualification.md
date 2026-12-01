@@ -33,8 +33,10 @@ python3.12 -m venv .venv
 The scanner distribution is `zerograph`; the platform distribution is
 `zerograph-platform`, so installing both does not replace either package.
 
-From `backend/`, use `PYTHONPATH=. ../.venv/bin/python scripts/qualify_analysis.py
---output analysis.json` for the bounded local analysis benchmark. For full 100k runtime
+From `backend/`, use `PYTHONPATH=. ../.venv/bin/python scripts/qualify_scale.py
+--sizes 1000 5000 20000 100000 --output scale.json` for precomputed overview/findings
+latency with the in-memory graph adapter. `qualify_analysis.py` separately measures
+compute-on-read bounded analysis and is not the sub-50ms qualification. For full 100k runtime
 qualification use the following scripts with disposable PostgreSQL and empty Memgraph
 instances (see each script's `--help`):
 
@@ -48,3 +50,23 @@ instances (see each script's `--help`):
 Keep generated reports with the tested commit, seed, machine, environment, byte counts
 and measured denominators. Report actual results even when they differ from historical
 numbers; a configured limit or passing unit test is not a capacity measurement.
+
+
+For an actual 0.5 GB aggregate upload and persisted-content verification:
+
+```sh
+cd backend
+PYTHONPATH=. ../.venv/bin/python scripts/qualify_publication.py \
+  --database-url "$DISPOSABLE_POSTGRES_URL" \
+  --graph-uri "$EMPTY_MEMGRAPH_URI" \
+  --restore-graph-uri "$SECOND_EMPTY_MEMGRAPH_URI" \
+  --size 100000 --revisions 2 --minimum-upload-bytes 500000000 \
+  --output publication-500mb.json
+```
+
+The fixture adds deterministic valid metadata to each node and streams bounded chunks;
+the harness verifies persisted payloads after publication. Generator-only validation
+emitted 502,988,890 bytes in 130 chunks (largest 3,898,250 bytes). That validates the
+fixture, **not** successful HTTP upload or graph publication. Fresh end-to-end 0.5 GB
+qualification is pending because the local Docker/Memgraph daemon was unavailable;
+the configured body cap remains unchanged.
